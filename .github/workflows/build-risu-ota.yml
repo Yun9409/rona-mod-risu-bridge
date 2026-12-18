@@ -1,0 +1,78 @@
+name: Build & Publish /risu/ OTA Bundle
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 18 * * *'
+
+permissions:
+  contents: write
+
+jobs:
+  build-risu-ota:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - name: Build same-origin /risu/ OTA bundle
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          npm install -g pnpm@latest
+          rm -rf /tmp/risuai-build /tmp/risuai-dist /tmp/risu-ota
+          eval "$(node -e '
+            (async () => {
+              const candidates = ["main", "alpha", "nightly", "canary", "beta", "next", "dev"];
+              const headers = { Accept: "application/vnd.github+json", "User-Agent": "RONA-Bridge-CI" };
+              if (process.env.GH_TOKEN) headers.Authorization = `Bearer ${process.env.GH_TOKEN}`;
+              let bestBranch = "main";
+              let bestTs = 0;
+              for (const b of candidates) {
+                try {
+                  const res = await fetch(`https://api.github.com/repos/kwaroran/RisuAI/commits/${encodeURIComponent(b)}`, { headers });
+                  if (!res.ok) continue;
+                  const data = await res.json();
+                  const dt = Date.parse(data?.commit?.committer?.date || data?.commit?.author?.date || "");
+                  if (!Number.isNaN(dt) && dt >= bestTs) { bestTs = dt; bestBranch = b; }
+                } catch (_) {}
+              }
+              console.log(`RISU_BRANCH=${JSON.stringify(bestBranch)}`);
+            })();
+          ')"
+          git clone --depth 1 --branch "$RISU_BRANCH" https://github.com/kwaroran/RisuAI.git /tmp/risuai-build
+          RISU_SHA=$(git -C /tmp/risuai-build rev-parse HEAD)
+          RISU_SHORT=$(git -C /tmp/risuai-build rev-parse --short HEAD)
+          RISU_DATE=$(git -C /tmp/risuai-build log -1 --format=%cI)
+          RISU_MSG=$(git -C /tmp/risuai-build log -1 --format=%s)
+          BUILT_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+
+          node scripts/patch-risuai-for-kora.mjs /tmp/risuai-build public/kora-risu-bridge.js
+          pnpm --dir /tmp/risuai-build install --frozen-lockfile --ignore-scripts
+          VITE_RISU_LEGAL_CONFIGURED=TRUE VITE_RISU_NIGHTLY_BUILD=TRUE VITE_RISU_BUILD_TIME="$BUILT_AT" pnpm --dir /tmp/risuai-build exec vite build --base=/risu/ --outDir /tmp/risuai-dist
+          find /tmp/risuai-dist -name "*.map" -delete
+
+          mkdir -p /tmp/risu-ota
+          RISU_BRANCH="$RISU_BRANCH" RISU_SHA="$RISU_SHA" RISU_SHORT="$RISU_SHORT" RISU_DATE="$RISU_DATE" RISU_MSG="$RISU_MSG" BUILT_AT="$BUILT_AT" REPO="${GITHUB_REPOSITORY}"             node -e '
+              const fs = require("fs");
+              const meta = {
+                branch: process.env.RISU_BRANCH || "main",
+                channel: "alpha-nightly",
+                sha: process.env.RISU_SHA,
+                shortSha: process.env.RISU_SHORT,
+                commitDate: process.env.RISU_DATE,
+                commitMessage: process.env.RISU_MSG,
+                builtAt: process.env.BUILT_AT,
+                bundleUrl: `https://github.com/${process.env.REPO}/releases/download/risu-latest/risu-bundle.zip`
+              };
+              fs.writeFileSync("/tmp/risuai-dist/kora-risu-meta.json", JSON.stringify(meta, null, 2));
+              fs.writeFileSync("/tmp/risu-ota/risu-version.json", JSON.stringify(meta, null, 2));
+            '
+          (cd /tmp/risuai-dist && zip -qr /tmp/risu-ota/risu-bundle.zip .)
+          cp public/kora-risu-bridge.js /tmp/risu-ota/kora-risu-bridge.js
+      - name: Publish to risu-latest release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload risu-latest /tmp/risu-ota/risu-version.json /tmp/risu-ota/risu-bundle.zip /tmp/risu-ota/kora-risu-bridge.js --clobber ||           gh release create risu-latest /tmp/risu-ota/risu-version.json /tmp/risu-ota/risu-bundle.zip /tmp/risu-ota/kora-risu-bridge.js --title "Risu Bridge OTA Bundle (Latest)" --notes "Automated /risu/ same-origin OTA bundle build."
